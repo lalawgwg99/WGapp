@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { areaFees, extras, products, splitAC, windowAC, type FeeItem } from "./pricing-data";
 
 const money = (value: number) => `NT$ ${value.toLocaleString("zh-TW")}`;
@@ -164,20 +164,19 @@ const wallGroupLabel = (group: ReturnType<typeof wallGroup>) => group === "own" 
   : group === "other" ? "特殊施工"
   : null;
 
-const areaOptions = Object.entries(areaFees).flatMap(([fee, info]) => {
-  if (fee === "0") {
-    return [{
-      value: `0:${info.places}`,
-      fee: info.price,
-      place: info.places,
-    }];
-  }
-  return info.places.split("、").map((place) => ({
-    value: `${fee}:${place}`,
-    fee: info.price,
-    place,
-  }));
-});
+const areaGroups = Object.entries(areaFees).map(([fee, info]) => ({
+  fee: info.price,
+  label: info.price === 0 ? "免跨區費（高雄市區）" : info.price === null ? "跨區費另議" : `跨區費 +${money(info.price)}`,
+  options: fee === "0"
+    ? [{ value: `0:${info.places}`, fee: info.price, place: info.places }]
+    : info.places.split("、").map((place) => ({
+        value: `${fee}:${place}`,
+        fee: info.price,
+        place,
+      })),
+}));
+
+const areaOptions = areaGroups.flatMap((group) => group.options);
 
 type ProductCategory = "電視" | "冰箱" | "洗衣機" | "冷氣" | "小家電" | "影音";
 const productCategories: Array<{ id: ProductCategory; hint: string; Icon: React.ComponentType<{ className?: string }> }> = [
@@ -189,8 +188,13 @@ const productCategories: Array<{ id: ProductCategory; hint: string; Icon: React.
   { id: "影音", hint: "劇院／音響", Icon: AudioIcon },
 ];
 
-const preferredExtras: Record<"appliance" | "split" | "window", string[]> = {
-  appliance: ["door", "fridge-door", "washer-stack", "tv-own-fixed59", "tv-existing"],
+const preferredExtrasByCategory: Record<ProductCategory | "split" | "window", string[]> = {
+  電視: ["tv-own-fixed59", "tv-existing", "tv-kit-fixed55", "tv-own-tilt59", "cable", "door"],
+  影音: ["tv-own-fixed59", "tv-existing", "cable", "door"],
+  冰箱: ["fridge-door", "door"],
+  洗衣機: ["washer-stack", "door"],
+  小家電: ["door"],
+  冷氣: ["ac-remove-recycle", "ac-remove11", "pipe23", "duct80", "hole25", "galv-small", "socket"],
   split: ["ac-remove-recycle", "ac-remove11", "pipe23", "duct80", "hole25", "galv-small", "socket"],
   window: ["window-remove-recycle", "window-remove-self", "window-frame", "window-hang", "window-cover", "socket", "awning-small", "iron-hollow"],
 };
@@ -208,14 +212,27 @@ export default function Home() {
   const [noElevator, setNoElevator] = useState(false);
   const [floor, setFloor] = useState(3);
   const [showAllExtras, setShowAllExtras] = useState(false);
+  const [extrasExpanded, setExtrasExpanded] = useState(false);
   const [selectedExtras, setSelectedExtras] = useState<Record<string, number>>({});
   const [globalQuery, setGlobalQuery] = useState("");
   const [feeQuery, setFeeQuery] = useState("");
   const [feeFilter, setFeeFilter] = useState<MainCategory>("全部");
   const [showAllFees, setShowAllFees] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [openStep, setOpenStep] = useState<"product" | "delivery" | "extras">("product");
+  const [toastState, setToastState] = useState<{ message: string; kind: "table" | "undo" } | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    cart: Record<string, number>;
+    over10kMap: Record<string, boolean>;
+    area: string;
+    noElevator: boolean;
+    floor: number;
+    selectedExtras: Record<string, number>;
+  } | null>(null);
+  const [isEstimateVisible, setIsEstimateVisible] = useState(false);
+
+  const copyTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const currentList = productCategory === "電視" ? products.filter((item) => item.category === "電視")
     : productCategory === "冰箱" ? products.filter((item) => item.category === "冰箱")
@@ -235,7 +252,6 @@ export default function Home() {
     setProductCategory(next);
     setMode(next === "冷氣" ? "split" : "appliance");
     setProductId(list[0].id);
-    setIsOver10k(false);
   };
 
   const selectProduct = (id: string) => {
@@ -261,19 +277,25 @@ export default function Home() {
 
   const cartHasSplit = cartRows.some((row) => splitAC.some((item) => item.id === row.item.id));
   const cartHasWindow = cartRows.some((row) => windowAC.some((item) => item.id === row.item.id));
-  const cartHasAppliance = cartRows.some((row) => products.some((item) => item.id === row.item.id));
-  
+  const cartHasTV = cartRows.some((row) => row.item.category === "電視" || row.item.category === "影音");
+  const cartHasNonTVAppliance = cartRows.some((row) => row.item.category === "冰箱" || row.item.category === "洗衣" || row.item.category === "小型家電");
+
   const extraCategories = new Set<string>();
-  if (mode === "appliance" || cartHasAppliance) ["一般加項", "電視壁掛", "電視安裝", "影音安裝"].forEach((value) => extraCategories.add(value));
+  if (productCategory === "電視" || productCategory === "影音" || cartHasTV) {
+    ["一般加項", "電視壁掛", "電視安裝"].forEach((value) => extraCategories.add(value));
+  }
+  if ((productCategory !== "冷氣" && productCategory !== "電視" && productCategory !== "影音") || cartHasNonTVAppliance) {
+    extraCategories.add("一般加項");
+  }
   if (mode === "split" || cartHasSplit) ["分離式冷氣", "冷氣共用"].forEach((value) => extraCategories.add(value));
   if (mode === "window" || cartHasWindow) ["窗型冷氣", "冷氣共用"].forEach((value) => extraCategories.add(value));
   const relevantExtras = extras.filter((item) => extraCategories.has(item.category));
   const preferredIds = Array.from(new Set([
     ...Object.keys(selectedExtras),
-    ...preferredExtras[mode],
-    ...(cartHasAppliance ? preferredExtras.appliance : []),
-    ...(cartHasSplit ? preferredExtras.split : []),
-    ...(cartHasWindow ? preferredExtras.window : []),
+    ...(mode === "split" ? preferredExtrasByCategory.split : mode === "window" ? preferredExtrasByCategory.window : preferredExtrasByCategory[productCategory]),
+    ...(cartHasTV ? preferredExtrasByCategory["電視"] : []),
+    ...(cartHasSplit ? preferredExtrasByCategory.split : []),
+    ...(cartHasWindow ? preferredExtrasByCategory.window : []),
   ]));
   const sortedExtras = [...relevantExtras].sort((a, b) => {
     const aIndex = preferredIds.indexOf(a.id);
@@ -308,7 +330,7 @@ export default function Home() {
     const haystack = `${item.category}${item.name}${item.note ?? ""}`.toLowerCase();
     return matchCategory && haystack.includes(feeQuery.toLowerCase());
   });
-  const feeLimit = showAllFees || feeQuery || feeFilter !== "全部" ? 80 : 12;
+  const feeLimit = showAllFees || feeQuery || feeFilter !== "全部" ? filteredFees.length : 12;
 
   const normalizedGlobalQuery = globalQuery.trim().toLowerCase();
   const globalResults = normalizedGlobalQuery ? [
@@ -388,6 +410,7 @@ export default function Home() {
     } else if (result.kind === "地區") {
       setArea(result.value);
     } else {
+      setExtrasExpanded(true);
       setShowAllExtras(true);
       setExtra(result.value, 1);
     }
@@ -440,7 +463,8 @@ export default function Home() {
     } catch {
       setCopyStatus("error");
     }
-    window.setTimeout(() => setCopyStatus("idle"), 2200);
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopyStatus("idle"), 2200);
   };
 
   const shareToLine = () => {
@@ -450,23 +474,84 @@ export default function Home() {
     window.open(lineUrl, "_blank");
   };
 
+  const showTimedToast = (message: string, kind: "table" | "undo", duration = 2500) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToastState({ message, kind });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastState(null);
+      if (kind === "undo") setUndoSnapshot(null);
+    }, duration);
+  };
+
   const handleAddFromTable = (item: FeeItem) => {
     if (products.some((p) => p.id === item.id) || splitAC.some((p) => p.id === item.id) || windowAC.some((p) => p.id === item.id)) {
       addQuickItem(item.id);
-      setToastMessage(`已將「${item.name}」加入清單`);
+      showTimedToast(`已將「${item.name}」加入清單`, "table");
     } else {
       setExtra(item.id, (selectedExtras[item.id] ?? 0) + 1);
-      setToastMessage(`已將「${item.name}」加入施工加項`);
+      showTimedToast(`已將「${item.name}」加入施工加項`, "table");
     }
-    window.setTimeout(() => setToastMessage(null), 2500);
   };
+
+  const handleClearCart = () => {
+    if (!hasEstimateItems) return;
+    setUndoSnapshot({ cart, over10kMap, area, noElevator, floor, selectedExtras });
+    setCart({});
+    setOver10kMap({});
+    setQuantity(1);
+    setArea(areaOptions[0].value);
+    setNoElevator(false);
+    setFloor(3);
+    setSelectedExtras({});
+    setCopyStatus("idle");
+    showTimedToast("已清空清單", "undo", 3000);
+  };
+
+  const handleUndoClear = () => {
+    if (!undoSnapshot) return;
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setCart(undoSnapshot.cart);
+    setOver10kMap(undoSnapshot.over10kMap);
+    setArea(undoSnapshot.area);
+    setNoElevator(undoSnapshot.noElevator);
+    setFloor(undoSnapshot.floor);
+    setSelectedExtras(undoSnapshot.selectedExtras);
+    setUndoSnapshot(null);
+    setToastState(null);
+  };
+
+  useEffect(() => {
+    if (activeTab !== "calculator" || !hasEstimateItems) {
+      setIsEstimateVisible(false);
+      return;
+    }
+    const target = document.getElementById("estimate");
+    if (!target || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      ([entry]) => setIsEstimateVisible(entry.isIntersecting),
+      { threshold: 0.1 },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [activeTab, hasEstimateItems]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   return (
     <main>
-      {toastMessage && (
+      {toastState && (
         <div className="toast-pill" role="status" aria-live="polite">
-          <span>{toastMessage}</span>
-          <button type="button" className="toast-btn" onClick={() => { setActiveTab("calculator"); setToastMessage(null); }}>查看明細 →</button>
+          <span>{toastState.message}</span>
+          {toastState.kind === "table" ? (
+            <button type="button" className="toast-btn" onClick={() => { setActiveTab("calculator"); setToastState(null); }}>查看明細 →</button>
+          ) : (
+            <button type="button" className="toast-action-btn" onClick={handleUndoClear}>復原</button>
+          )}
         </div>
       )}
       <header className="site-header">
@@ -484,8 +569,8 @@ export default function Home() {
       </header>
 
       {/* 行動版視圖切換（桌機用 header nav，手機版 nav 被隱藏，改用這個） */}
-      <div className="view-switcher-bar" role="tablist" aria-label="視圖切換">
-        <div className="view-switcher">
+      <div className="view-switcher-bar">
+        <div className="view-switcher" role="tablist" aria-label="頁面切換">
           <button type="button" role="tab" aria-selected={activeTab === "calculator"} className={activeTab === "calculator" ? "view-tab active" : "view-tab"} onClick={() => { setActiveTab("calculator"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>費用試算</button>
           <button type="button" role="tab" aria-selected={activeTab === "fees"} className={activeTab === "fees" ? "view-tab active" : "view-tab"} onClick={() => { setActiveTab("fees"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>完整價目</button>
           <button type="button" role="tab" aria-selected={activeTab === "notes"} className={activeTab === "notes" ? "view-tab active" : "view-tab"} onClick={() => { setActiveTab("notes"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>計費說明</button>
@@ -573,7 +658,7 @@ export default function Home() {
 
                 {openStep === "product" && <div className="step-content">
                 <div className="spec-chips-wrap">
-                  <span className="spec-chips-label">{productCategory}常用規格：</span>
+                  <span className="spec-chips-label">{productCategory}規格：</span>
                   <div className="spec-chips">
                     {currentList.map((item) => (
                       <button
@@ -582,13 +667,23 @@ export default function Home() {
                         className={productId === item.id ? "spec-chip active" : "spec-chip"}
                         onClick={() => selectProduct(item.id)}
                       >
-                        {item.name.replace(/^[1-9] 對 [1-9]｜/, "")} ｜ {item.price !== null ? money(item.price) : "另議"}
+                        {item.name.replace(/^1 對 1｜/, "")} ｜ {item.price !== null ? money(item.price) : "另議"}
                       </button>
                     ))}
                   </div>
                 </div>
 
                 <div className="field-grid add-grid">
+                  {currentList.length > 10 && (
+                    <label className="field">
+                      <span>{productCategory}完整型號規格</span>
+                      <select value={productId} onChange={(e) => selectProduct(e.target.value)}>
+                        {currentList.map((item) => (
+                          <option key={item.id} value={item.id}>{item.name} ｜ {item.price !== null ? money(item.price) : "另議"}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                   <label className="field">
                     <span>數量</span>
                     <div className="stepper">
@@ -674,8 +769,14 @@ export default function Home() {
                   <label className="field">
                     <span>鄉鎮／區域</span>
                     <select value={area} onChange={(e) => setArea(e.target.value)}>
-                      {areaOptions.map((option) => (
-                        <option key={option.value} value={option.value}>{option.place}｜跨區費 {option.fee === null ? "另議" : `+${money(option.fee)}`}</option>
+                      {areaGroups.map((group) => (
+                        <optgroup key={group.label} label={group.label}>
+                          {group.options.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.place}（{option.fee === null ? "另議" : option.fee === 0 ? "免跨區費" : `+${money(option.fee)}`}）
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   </label>
@@ -691,6 +792,7 @@ export default function Home() {
                         <select value={floor} onChange={(e) => setFloor(Number(e.target.value))}>
                           {[3,4,5,6,7,8,9,10].map((value) => <option key={value} value={value}>{value} 樓</option>)}
                         </select>
+                        <small>1–2 樓免樓層費</small>
                       </label>
                     )}
                   </div>
@@ -710,7 +812,7 @@ export default function Home() {
                   <span className="step-action">{openStep === "extras" ? "進行中" : selectedExtraRows.length > 0 ? "修改" : "選取"}</span>
                 </button>
 
-                {openStep === "extras" && <div className="step-content">{(showAllExtras || selectedExtraRows.length > 0) ? (
+                {openStep === "extras" && <div className="step-content">{(extrasExpanded || selectedExtraRows.length === 0) ? (
                   <>
                     <div className="extras-grid">
                       {availableExtras.map((item) => {
@@ -736,18 +838,32 @@ export default function Home() {
                     </div>
                     {sortedExtras.length > 6 && (
                       <button className="more-extras" onClick={() => setShowAllExtras((value) => !value)}>
-                        {showAllExtras ? "收起加項" : `展開其餘 ${sortedExtras.length - 6} 項`}
+                        {showAllExtras ? "收起部分加項" : `展開其餘 ${sortedExtras.length - 6} 項`}
                       </button>
                     )}
                   </>
+                ) : selectedExtraRows.length > 0 ? (
+                  <div className="selected-extras-pills">
+                    {selectedExtraRows.map(({ item, qty }) => (
+                      <button
+                        type="button"
+                        key={`pill-${item.id}`}
+                        className="selected-extra-pill"
+                        onClick={() => setExtrasExpanded(true)}
+                      >
+                        <span>{item.name} × {qty}</span>
+                        <b>{item.price === null ? "另議" : money(item.price * qty)}</b>
+                      </button>
+                    ))}
+                  </div>
                 ) : (
                   <button
                     type="button"
                     className="quick-open-extras"
-                    onClick={() => setShowAllExtras(true)}
+                    onClick={() => setExtrasExpanded(true)}
                   >
                     <span>＋ 點此選取特殊施工加項（壁掛／冷氣管線／洗孔／拆機）</span>
-                    <small>若無需特殊加項，可直接查看右側試算結果</small>
+                    <small>若無需特殊加項，可直接查看試算結果</small>
                   </button>
                 )}</div>}
               </div>
@@ -765,6 +881,9 @@ export default function Home() {
               )}
 
               <div className="estimate-total"><small>{hasQuoteItems ? "已知費用合計" : "預估合計"}</small><strong>{money(total)}</strong></div>
+              {total === 0 && discountTotal > 0 && (
+                <p className="over10k-zero-note">已套用單機滿萬免基本費</p>
+              )}
               <div className="estimate-lines">
                 {cartRows.map(({ item, qty, isOver10k: item10k }) => (
                   <div key={`summary-${item.id}`}>
@@ -777,6 +896,9 @@ export default function Home() {
                     <span>商品基本費小計</span>
                     <b>{money(baseTotal)}{discountTotal > 0 && <small className="tag-free">（已折抵 {money(discountTotal)}）</small>}</b>
                   </div>
+                )}
+                {hasEstimateItems && (
+                  <div><span>搬運方式</span><b>{noElevator ? `無電梯 ${floor} 樓` : "有電梯（免樓層費）"}</b></div>
                 )}
                 {cartRows.length > 0 && <div><span>{selectedArea.place}跨區費（同址一次）</span><b>{selectedArea.fee === null ? "另議" : money(areaTotal)}</b></div>}
                 {stairTotal > 0 && <div><span>樓層搬運費</span><b>{money(stairTotal)}</b></div>}
@@ -795,7 +917,7 @@ export default function Home() {
                   <button type="button" className="copy-quote" onClick={copyEstimate} disabled={!hasEstimateItems}>
                     {copyStatus === "copied" ? "已複製明細 ✓" : copyStatus === "error" ? "複製失敗，請重試" : "複製報價明細"}
                   </button>
-                  <button type="button" onClick={() => { setCart({}); setOver10kMap({}); setQuantity(1); setArea(areaOptions[0].value); setNoElevator(false); setFloor(3); setSelectedExtras({}); setCopyStatus("idle"); }}>
+                  <button type="button" onClick={handleClearCart} disabled={!hasEstimateItems}>
                     清空清單
                   </button>
                 </div>
@@ -805,16 +927,16 @@ export default function Home() {
         </section>
       )}
 
-      {cartRows.length > 0 && (
+      {hasEstimateItems && (
         <button
           type="button"
-          className="mobile-total"
+          className={`mobile-total${activeTab === "calculator" && isEstimateVisible ? " is-hidden" : ""}`}
           onClick={() => {
             setActiveTab("calculator");
             window.setTimeout(() => document.getElementById("estimate")?.scrollIntoView({ behavior: "smooth" }), 50);
           }}
         >
-          <span>{cartRows.reduce((sum, row) => sum + row.qty, 0)} 件商品</span>
+          <span>{cartRows.length > 0 ? `${cartRows.reduce((sum, row) => sum + row.qty, 0)} 件商品` : `${selectedExtraRows.length} 項施工加項`}</span>
           <b>{money(total)}{hasQuoteItems && <small>＋另議</small>}</b>
           <em>明細 ↑</em>
         </button>
@@ -912,7 +1034,6 @@ export default function Home() {
             </table>
             {filteredFees.length === 0 && <p className="empty-state">查無相符項目。</p>}
           </div>
-          {filteredFees.length > feeLimit && feeLimit === 80 && <p className="list-note">共 {filteredFees.length} 筆，請使用分類或關鍵字篩選。</p>}
 
           {!feeQuery && feeFilter === "全部" && filteredFees.length > 12 && (
             <button className="show-all-fees" type="button" onClick={() => setShowAllFees((value) => !value)}>
