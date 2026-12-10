@@ -1119,6 +1119,7 @@ export default function Home() {
           </div>
           <span>家電配送安裝費試算</span>
         </div>
+        <a href="mailto:mumu9988@muse.ai">聯絡我們：mumu9988@muse.ai</a>
         <a href="#top">回到頁首 ↑</a>
       </footer>
     </main>
